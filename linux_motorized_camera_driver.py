@@ -140,6 +140,7 @@ import sys
 import threading
 import time
 import tempfile
+import unicodedata
 
 APT_PACKAGES = {
     "module Python cv2 (OpenCV)": "python3-opencv",
@@ -180,6 +181,42 @@ def tr(key, **kwargs):
         return text
 
 _TRANSLATIONS = load_translations()
+_AI_TRANSLATIONS = {
+    "en": {
+        "ai_mode_off": "Disabled",
+        "ai_mode_auto": "Auto — detect all object types",
+        "ai_section": "AI detection",
+        "tracking_section": "Tracking",
+        "options_section": "Options",
+        "zoom_enabled": "Automatic zoom",
+        "target_confidence": "Last detected: {label} — confidence {score:.1f}%",
+        "manual_detect": "Detect",
+        "manual_invert_up_down": "Invert up/down",
+        "manual_invert_left_right": "Invert left/right",
+        "manual_invert_video": "Flip video vertically",
+        "manual_rotate_video_180": "Rotate video 180°",
+        "detection_none": "No object detected",
+        "detection_unavailable": "Detection unavailable: {error}",
+    },
+    "fr": {
+        "ai_mode_off": "Désactivé",
+        "ai_mode_auto": "Auto — détecter tous les types d’objets",
+        "ai_section": "Détection IA",
+        "tracking_section": "Suivi",
+        "options_section": "Options",
+        "zoom_enabled": "Zoom automatique",
+        "target_confidence": "Dernier objet détecté : {label} — confiance {score:.1f}%",
+        "manual_detect": "Détection",
+        "manual_invert_up_down": "Inverser haut/bas",
+        "manual_invert_left_right": "Inverser gauche/droite",
+        "manual_invert_video": "Inverser la vidéo (verticalement)",
+        "manual_rotate_video_180": "Rotation vidéo 180°",
+        "detection_none": "Aucun objet détecté",
+        "detection_unavailable": "Détection indisponible : {error}",
+    },
+}
+for _lang, _entries in _AI_TRANSLATIONS.items():
+    _TRANSLATIONS.setdefault(_lang, {}).update(_entries)
 
 # Dernière image d’aperçu destinée au thread Tkinter.
 PREVIEW_QUEUE = queue.Queue(maxsize=1)
@@ -193,6 +230,143 @@ try:
     import numpy as np
 except ImportError:
     np = None
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = ImageDraw = ImageFont = None
+
+_UNICODE_FONT_PATH = None
+_UNICODE_FONT_PATH_SEARCHED = False
+_UNICODE_FONT_CACHE = {}
+
+def draw_caption_banner(frame_bgr, text, height=40, size=19, color_rgb=(255, 255, 255),
+                       background_bgr=(30, 30, 30), padding=10):
+    """Render a vertically centered, clipped Unicode caption into the top banner."""
+    if frame_bgr is None or frame_bgr.ndim < 2 or frame_bgr.size == 0:
+        return frame_bgr
+    frame_height, frame_width = frame_bgr.shape[:2]
+    band_height = min(max(1, int(height)), frame_height)
+    # Keep a dedicated copied ROI; convert BGR->RGB for PIL and write the whole
+    # ROI back as BGR so no stale/cropped pixels are left behind.
+    roi_bgr = frame_bgr[:band_height, :].copy()
+    roi_bgr[...] = tuple(map(int, background_bgr))
+
+    if Image is not None and ImageDraw is not None and ImageFont is not None and np is not None:
+        global _UNICODE_FONT_PATH, _UNICODE_FONT_PATH_SEARCHED
+        try:
+            if not _UNICODE_FONT_PATH_SEARCHED:
+                font_paths = [
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                ]
+                for pattern in (
+                    "/usr/share/fonts/truetype/noto/*Sans*Regular*.ttf",
+                    "/usr/share/fonts/opentype/noto/*Sans*Regular*.otf",
+                ):
+                    font_paths.extend(glob.glob(pattern))
+                _UNICODE_FONT_PATH = next(
+                    (path for path in font_paths if os.path.isfile(path)), None
+                )
+                _UNICODE_FONT_PATH_SEARCHED = True
+            if _UNICODE_FONT_PATH:
+                font = _UNICODE_FONT_CACHE.get(size)
+                if font is None:
+                    font = ImageFont.truetype(_UNICODE_FONT_PATH, size)
+                    _UNICODE_FONT_CACHE[size] = font
+                rgb_image = Image.fromarray(roi_bgr[:, :, ::-1].copy())
+                drawer = ImageDraw.Draw(rgb_image)
+                available_width = max(0, frame_width - 2 * int(padding))
+                rendered = str(text)
+                bbox = drawer.textbbox((0, 0), rendered, font=font)
+                while rendered and bbox[2] - bbox[0] > available_width:
+                    rendered = rendered[:-1]
+                    candidate = rendered.rstrip() + "…" if rendered else "…"
+                    candidate_bbox = drawer.textbbox((0, 0), candidate, font=font)
+                    if candidate_bbox[2] - candidate_bbox[0] <= available_width:
+                        rendered, bbox = candidate, candidate_bbox
+                        break
+                    bbox = drawer.textbbox((0, 0), rendered, font=font)
+                if not rendered and str(text):
+                    rendered = "…"
+                    bbox = drawer.textbbox((0, 0), rendered, font=font)
+                if bbox[2] - bbox[0] > available_width:
+                    rendered = ""
+                if rendered:
+                    glyph_height = bbox[3] - bbox[1]
+                    x = int(padding) - bbox[0]
+                    y = (band_height - glyph_height) // 2 - bbox[1]
+                    drawer.text((x, y), rendered, font=font, fill=tuple(color_rgb))
+                frame_bgr[:band_height, :] = np.asarray(rgb_image)[:, :, ::-1]
+                return frame_bgr
+        except (OSError, ValueError, TypeError):
+            pass
+
+    # OpenCV fallback: use an ASCII-safe string and fit it inside the banner.
+    fallback_text = unicodedata.normalize("NFKD", str(text))
+    fallback_text = fallback_text.encode("ascii", "ignore").decode("ascii")
+    if cv2 is not None and fallback_text:
+        scale = max(0.1, float(size) / 30.0)
+        while fallback_text and cv2.getTextSize(
+                fallback_text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] > max(0, frame_width - 2 * padding):
+            fallback_text = fallback_text[:-1]
+        text_size, baseline = cv2.getTextSize(
+            fallback_text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1
+        ) if fallback_text else ((0, 0), 0)
+        y = max(text_size[1], (band_height + text_size[1] - baseline) // 2)
+        cv2.putText(roi_bgr, fallback_text, (padding, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    scale, tuple(reversed(tuple(color_rgb))), 1, cv2.LINE_AA)
+    frame_bgr[:band_height, :] = roi_bgr
+    return frame_bgr
+
+
+def draw_unicode_text(frame_bgr, text, org, size, color_rgb):
+    """Draw text on a BGR frame, using a Unicode-capable PIL font when available."""
+    global _UNICODE_FONT_PATH, _UNICODE_FONT_PATH_SEARCHED
+    if Image is not None and ImageDraw is not None and ImageFont is not None and np is not None:
+        try:
+            if not _UNICODE_FONT_PATH_SEARCHED:
+                font_paths = [
+                    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                    "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                ]
+                for pattern in (
+                    "/usr/share/fonts/truetype/noto/*Sans*Regular*.ttf",
+                    "/usr/share/fonts/opentype/noto/*Sans*Regular*.otf",
+                ):
+                    font_paths.extend(glob.glob(pattern))
+                _UNICODE_FONT_PATH = next(
+                    (path for path in font_paths if os.path.isfile(path)), None
+                )
+                _UNICODE_FONT_PATH_SEARCHED = True
+            if _UNICODE_FONT_PATH:
+                font = _UNICODE_FONT_CACHE.get(size)
+                if font is None:
+                    font = ImageFont.truetype(_UNICODE_FONT_PATH, size)
+                    _UNICODE_FONT_CACHE[size] = font
+                rgb_image = Image.fromarray(frame_bgr[:, :, ::-1].copy())
+                ImageDraw.Draw(rgb_image).text(
+                    org, str(text), font=font, fill=tuple(color_rgb)
+                )
+                frame_bgr[...] = np.asarray(rgb_image)[:, :, ::-1]
+                return frame_bgr
+        except (OSError, ValueError, TypeError):
+            # If the installed font or PIL renderer is unusable, retain a safe fallback.
+            pass
+
+    # OpenCV's Hershey fonts are ASCII-only; normalize accents for the fallback.
+    fallback_text = unicodedata.normalize("NFKD", str(text))
+    fallback_text = fallback_text.encode("ascii", "ignore").decode("ascii")
+    cv2.putText(
+        frame_bgr, fallback_text, tuple(map(int, org)),
+        cv2.FONT_HERSHEY_SIMPLEX, max(0.1, float(size) / 30.0),
+        tuple(reversed(tuple(color_rgb))), 1, cv2.LINE_AA,
+    )
+    return frame_bgr
 
 
 # Linux videodev2.h
@@ -215,7 +389,245 @@ FLAG_WRITE_ONLY = 0x0040
 
 MODEL_NAME = "face_detection_yunet_2023mar.onnx"
 MODEL_URL = "https://huggingface.co/opencv/face_detection_yunet/resolve/main/face_detection_yunet_2023mar.onnx"
-DEFAULT_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), MODEL_NAME)
+DEFAULT_MODEL = os.environ.get(
+    "FOLLOW_ME_FACE_MODEL",
+    os.path.join(os.path.expanduser("~/.cache/follow_me/models"), MODEL_NAME),
+)
+
+# YOLOv8n COCO model compiled for Hailo-10H with on-device NMS.
+OBJECT_MODEL_NAME = "yolov8n-hailo10h.hef"
+OBJECT_MODEL_URL = (
+    "https://hailo-model-zoo.s3.eu-west-2.amazonaws.com/"
+    "ModelZoo/Compiled/v5.3.0/hailo10h/yolov8n.hef"
+)
+DEFAULT_OBJECT_MODEL = os.environ.get(
+    "FOLLOW_ME_OBJECT_MODEL",
+    os.path.join(os.path.expanduser("~/.cache/follow_me/models"), OBJECT_MODEL_NAME),
+)
+COCO_LABELS = (
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck",
+    "boat", "traffic light", "fire hydrant", "stop sign", "parking meter", "bench",
+    "bird", "cat", "dog", "horse", "sheep", "cow", "elephant", "bear", "zebra",
+    "giraffe", "backpack", "umbrella", "handbag", "tie", "suitcase", "frisbee",
+    "skis", "snowboard", "sports ball", "kite", "baseball bat", "baseball glove",
+    "skateboard", "surfboard", "tennis racket", "bottle", "wine glass", "cup", "fork",
+    "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange", "broccoli",
+    "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard",
+    "cell phone", "microwave", "oven", "toaster", "sink", "refrigerator", "book",
+    "clock", "vase", "scissors", "teddy bear", "hair drier", "toothbrush",
+)
+
+
+def download_file(url, destination, min_size=100_000):
+    """Download atomically via curl/wget or urllib and reject empty/truncated files."""
+    destination = os.path.expanduser(destination)
+    part_path = destination + ".part"
+    os.makedirs(os.path.dirname(os.path.abspath(destination)), exist_ok=True)
+    try:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        curl = shutil.which("curl")
+        wget = shutil.which("wget")
+        if curl:
+            result = subprocess.run(
+                [curl, "-L", "--fail", "--silent", "--show-error", "-o", part_path, url],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300,
+            )
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or "curl failed")
+        elif wget:
+            result = subprocess.run(
+                [wget, "-O", part_path, url], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, timeout=300,
+            )
+            if result.returncode:
+                raise RuntimeError(result.stderr.strip() or "wget failed")
+        else:
+            import urllib.request
+            urllib.request.urlretrieve(url, part_path)
+        if not os.path.isfile(part_path) or os.path.getsize(part_path) < min_size:
+            raise RuntimeError("downloaded file is missing or unexpectedly small")
+        os.replace(part_path, destination)
+        return destination
+    finally:
+        try:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+        except OSError:
+            pass
+
+
+class HailoObjectDetector:
+    """HailoRT detector for YOLOv8n HEF (COCO, Hailo NMS output)."""
+
+    def __init__(self, hef_path=DEFAULT_OBJECT_MODEL, confidence=0.35):
+        try:
+            from hailo_platform import VDevice
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                "--objects requires the HailoRT Python binding (hailo_platform) "
+                "and libhailort.so.5.3.0. On NixOS, run through follow-me or "
+                "rebuild after enabling the webcam/AI modules."
+            ) from exc
+        self.hef_path = os.path.expanduser(hef_path)
+        self.confidence = float(confidence)
+        if not os.path.isfile(self.hef_path) or os.path.getsize(self.hef_path) < 100_000:
+            if os.path.exists(self.hef_path) and not os.access(self.hef_path, os.W_OK):
+                # If a HEF is explicitly requested, report it rather than
+                # silently substituting a different model/path.
+                if os.path.abspath(self.hef_path) != os.path.abspath(DEFAULT_OBJECT_MODEL):
+                    raise RuntimeError(
+                        f"HEF absent/invalide et non inscriptible : {self.hef_path}. "
+                        "Utilisez un chemin de modèle accessible en écriture."
+                    )
+                self.hef_path = os.path.join(
+                    os.path.expanduser("~/.cache/follow_me/models"), OBJECT_MODEL_NAME
+                )
+            os.makedirs(os.path.dirname(os.path.abspath(self.hef_path)), exist_ok=True)
+            print(f"Téléchargement du HEF YOLOv8n Hailo-10H : {self.hef_path}")
+            download_file(OBJECT_MODEL_URL, self.hef_path)
+
+        self.device = VDevice()
+        self.model = None
+        self.configured = None
+        self.bindings = None
+        try:
+            self.model = self.device.create_infer_model(self.hef_path)
+            self.model.set_batch_size(1)
+            self.configured = self.model.configure()
+            # Bind output storage when creating the request. This is required
+            # for Hailo NMS outputs in HailoRT 5.3 (the generated output shape
+            # is flattened, but get_buffer(tf_format=False) decodes NMS records).
+            import numpy as _np
+            output_info = self.model.output()
+            output_dtype = (
+                _np.float32 if str(output_info.format.type).endswith("FLOAT32")
+                else _np.uint8
+            )
+            self.output_buffer = _np.empty(tuple(output_info.shape), dtype=output_dtype)
+            self.bindings = self.configured.create_bindings(
+                output_buffers={output_info.name: self.output_buffer}
+            )
+            shape = self.model.input().shape
+            # HailoRT input shape is normally NHWC: (1, height, width, channels).
+            if len(shape) == 4:
+                self.input_height, self.input_width = int(shape[1]), int(shape[2])
+            elif len(shape) == 3:
+                self.input_height, self.input_width = int(shape[0]), int(shape[1])
+            else:
+                raise RuntimeError(f"Unsupported HEF input shape: {shape}")
+        except Exception:
+            self.close()
+            raise
+
+    @staticmethod
+    def _as_detections(output, confidence):
+        """Normalize common Hailo NMS tensor layouts to (class, score, box)."""
+        import numpy as _np
+        arr = _np.asarray(output)
+        arr = _np.squeeze(arr)
+        found = []
+        if arr.ndim == 1 and arr.size >= 6:
+            arr = arr.reshape(1, -1)
+        # Flat NMS records: [ymin, xmin, ymax, xmax, score, class_id].
+        if arr.ndim == 2 and arr.shape[-1] >= 6:
+            for row in arr:
+                ymin, xmin, ymax, xmax, score, class_id = map(float, row[:6])
+                if 0 <= int(class_id) < len(COCO_LABELS) and score >= confidence:
+                    found.append((int(class_id), score, (xmin, ymin, xmax, ymax)))
+        # Per-class output commonly has shape [80, detections, 5], with
+        # each record [ymin, xmin, ymax, xmax, score].
+        elif arr.ndim == 3 and arr.shape[0] == len(COCO_LABELS) and arr.shape[-1] >= 5:
+            for class_id, class_rows in enumerate(arr):
+                for row in class_rows:
+                    ymin, xmin, ymax, xmax, score = map(float, row[:5])
+                    if score >= confidence and (xmax > xmin and ymax > ymin):
+                        found.append((class_id, score, (xmin, ymin, xmax, ymax)))
+        elif arr.ndim == 2 and arr.shape[-1] == 5:
+            # Per-class outputs may be returned one class at a time.
+            for row in arr:
+                ymin, xmin, ymax, xmax, score = map(float, row[:5])
+                if score >= confidence and xmax > xmin and ymax > ymin:
+                    found.append((0, score, (xmin, ymin, xmax, ymax)))
+        return found
+
+    def detect(self, frame):
+        """Infer on a BGR image; return boxes in input-frame pixel coordinates."""
+        import cv2 as _cv2
+        import numpy as _np
+        height, width = frame.shape[:2]
+        resized = _cv2.resize(frame, (self.input_width, self.input_height))
+        rgb = _cv2.cvtColor(resized, _cv2.COLOR_BGR2RGB)
+        self.bindings.input().set_buffer(_np.ascontiguousarray(rgb))
+        # HailoRT 5.3 requires the synchronous inference timeout (milliseconds).
+        # Keep it high enough for first-run Hailo-10H model initialization.
+        self.configured.run([self.bindings], timeout=10_000)
+        output_info = self.model.output()
+        outputs = self.bindings.output().get_buffer(tf_format=False)
+        # InferModel currently exposes one NMS output for this model. Accommodate
+        # dictionary/list return shapes across HailoRT releases as well.
+        if isinstance(outputs, dict):
+            output_values = list(outputs.values())
+        elif isinstance(outputs, (list, tuple)):
+            output_values = list(outputs)
+        else:
+            output_values = [outputs]
+        detections = []
+        decoded = []
+        # HAILO_NMS_BY_CLASS returns a list indexed by class ID. Each row is
+        # [ymin, xmin, ymax, xmax, score]; preserve the list index as the class.
+        if isinstance(outputs, list) and len(outputs) == len(COCO_LABELS):
+            for class_id, class_rows in enumerate(outputs):
+                rows = _np.asarray(class_rows)
+                if rows.size == 0:
+                    continue
+                rows = rows.reshape(-1, rows.shape[-1])
+                for row in rows:
+                    ymin, xmin, ymax, xmax, score = map(float, row[:5])
+                    if score >= self.confidence and xmax > xmin and ymax > ymin:
+                        decoded.append((class_id, score, (xmin, ymin, xmax, ymax)))
+        else:
+            for output in output_values:
+                decoded.extend(self._as_detections(output, self.confidence))
+
+        for class_id, score, box in decoded:
+            xmin, ymin, xmax, ymax = box
+            # Model-zoo NMS boxes are normalized [0,1]. Some HailoRT builds
+            # expose pixel coordinates instead, so scale both representations.
+            if max(abs(xmin), abs(ymin), abs(xmax), abs(ymax)) <= 2.0:
+                xmin, xmax = xmin * width, xmax * width
+                ymin, ymax = ymin * height, ymax * height
+            else:
+                xmin *= width / self.input_width
+                xmax *= width / self.input_width
+                ymin *= height / self.input_height
+                ymax *= height / self.input_height
+            xmin, xmax = sorted((max(0.0, min(width, xmin)), max(0.0, min(width, xmax))))
+            ymin, ymax = sorted((max(0.0, min(height, ymin)), max(0.0, min(height, ymax))))
+            if xmax > xmin and ymax > ymin:
+                detections.append({
+                    "class_id": class_id, "label": COCO_LABELS[class_id],
+                    "score": score, "box": (xmin, ymin, xmax - xmin, ymax - ymin),
+                })
+        return detections
+
+    def close(self):
+        """Release the configured model and Hailo virtual device."""
+        self.bindings = None
+        if self.configured is not None:
+            try:
+                self.configured.__exit__(None, None, None)
+            except (AttributeError, RuntimeError):
+                pass
+            self.configured = None
+        if self.device is not None:
+            try:
+                self.device.release()
+            except (AttributeError, RuntimeError):
+                pass
+            self.device = None
+
 
 
 def download_model(model_path):
@@ -357,6 +769,83 @@ def print_virtual_video_warning():
     )
 
 
+class AsyncHailoObjectDetector:
+    """Run Hailo inference off the PTZ loop; drop queued frames when behind."""
+
+    def __init__(self, detector):
+        self.detector = detector
+        self.frames = queue.Queue(maxsize=1)
+        self.lock = threading.Lock()
+        self.detections = []
+        self.completed_at = 0.0
+        self.result_generation = 0
+        self.error = None
+        self.closed = threading.Event()
+        self.stats_lock = threading.Lock()
+        self.thread = threading.Thread(
+            target=self._run, name="hailo-object-detection", daemon=True
+        )
+        self.thread.start()
+
+    def submit(self, frame):
+        if self.closed.is_set():
+            return
+        try:
+            self.frames.put_nowait(frame.copy())
+        except queue.Full:
+            try:
+                self.frames.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.frames.put_nowait(frame.copy())
+            except queue.Full:
+                pass
+
+    def latest(self, max_age=0.75):
+        with self.lock:
+            detections = list(self.detections)
+            completed_at = self.completed_at
+            error = self.error
+        if error is not None:
+            raise RuntimeError(f"Détection Hailo en arrière-plan échouée : {error}") from error
+        # Keep the most recent result until a newer inference replaces it;
+        # this avoids dropping the PTZ target while Hailo is still processing.
+        return detections
+
+    def result_version(self):
+        with self.lock:
+            return self.result_generation
+
+    def _run(self):
+        while not self.closed.is_set():
+            try:
+                frame = self.frames.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            try:
+                # Denoise only the copy sent to YOLO/Hailo. The original frame
+                # remains untouched for YuNet/PTZ tracking and video preview.
+                denoised = cv2.fastNlMeansDenoisingColored(
+                    frame, None, 3, 3, 7, 15
+                )
+                detections = self.detector.detect(denoised)
+            except Exception as exc:
+                with self.lock:
+                    self.error = exc
+                self.closed.set()
+                return
+            with self.lock:
+                self.detections = detections
+                self.completed_at = time.monotonic()
+                self.result_generation += 1
+
+    def close(self):
+        self.closed.set()
+        self.thread.join(timeout=12.0)
+        self.detector.close()
+
+
 class V4L2Control(ctypes.Structure):
     _fields_ = [
         ("id", ctypes.c_uint32),
@@ -486,7 +975,8 @@ def require_command(name):
     raise RuntimeError(f"Commande requise introuvable dans PATH : {name}. {guidance}")
 
 
-def quick_missing(need_tray=False, need_gui=False, need_virtual_video=False):
+def quick_missing(need_tray=False, need_gui=False, need_virtual_video=False,
+                  need_hailo=False):
     """Prérequis Python/système minimaux, sans afficher de chemin local."""
     missing = []
     if cv2 is None:
@@ -495,6 +985,11 @@ def quick_missing(need_tray=False, need_gui=False, need_virtual_video=False):
         missing.append("cv2.FaceDetectorYN (OpenCV récent avec YuNet)")
     if np is None:
         missing.append("module Python numpy")
+    if need_hailo:
+        try:
+            from hailo_platform import VDevice  # noqa: F401
+        except (ImportError, OSError) as exc:
+            missing.append(f"module Python HailoRT (hailo_platform) : {exc}")
     if need_tray:
         # Do not import pystray during the host-Python bootstrap probe: loading
         # its GTK/AppIndicator backend can emit GUI warnings before nix-shell
@@ -517,6 +1012,8 @@ def quick_missing(need_tray=False, need_gui=False, need_virtual_video=False):
             import tkinter  # noqa: F401
         except ImportError:
             missing.append("module Python tkinter")
+    if need_hailo and is_nixos() and not os.environ.get("FOLLOW_ME_NIX_SYSTEM"):
+        missing.append("module Python HailoRT absent du Python utilisé ; lancez follow-me")
     if shutil.which("v4l2-ctl") is None:
         missing.append("v4l2-ctl (v4l-utils)")
     if need_virtual_video and shutil.which("ffmpeg") is None:
@@ -529,12 +1026,20 @@ def quick_missing(need_tray=False, need_gui=False, need_virtual_video=False):
     return missing
 
 
-def ensure_nix_environment(need_tray=False, need_gui=False, need_virtual_video=False):
+def ensure_nix_environment(need_tray=False, need_gui=False, need_virtual_video=False,
+                           need_hailo=False):
     """Sur NixOS, relance dans le shell Nix intégré si un prérequis manque."""
-    missing = quick_missing(need_tray, need_gui, need_virtual_video)
+    missing = quick_missing(need_tray, need_gui, need_virtual_video, need_hailo)
+    # The integrated fallback environment does not include proprietary HailoRT;
+    # do not relaunch repeatedly when the selected system Python lacks the wheel.
     if not missing or os.environ.get("FOLLOW_ME_IN_NIX_SHELL"):
         return
-    if not (is_nixos() and shutil.which("nix-shell")):
+    if need_hailo:
+        raise RuntimeError(
+            "HailoRT doit être fourni par l’environnement follow-me NixOS. "
+            "Reconstruisez le système et lancez follow-me plutôt que python3."
+        )
+    if not (is_nixos() and shutil.which("nix-shell")):  
         return
     print("Prérequis manquants : " + ", ".join(missing) + ".", file=sys.stderr)
     fd, shell_file = tempfile.mkstemp(prefix="follow-me-", suffix=".nix")
@@ -666,13 +1171,23 @@ def check_prerequisites(args):
     model = os.path.expanduser(args.model)
     if os.path.isfile(model) and os.path.getsize(model) >= 100_000:
         ok(f"Modèle YuNet : {model}")
-    elif download_model(model):
-        ok(f"Modèle YuNet : {model}")
     else:
-        fail(
-            f"Modèle YuNet absent ou invalide : {model} ; téléchargement automatique échoué.\n"
-            f"         curl -L --fail -o '{model}' {MODEL_URL}"
-        )
+        # Nix-store paths and explicit unwritable paths must never be download
+        # destinations. Fall back to a user cache only for the packaged default.
+        if (os.path.abspath(model) == os.path.abspath(DEFAULT_MODEL)
+                and not os.access(os.path.dirname(model), os.W_OK)):
+            model = os.path.join(
+                os.path.expanduser("~/.cache/follow_me/models"), MODEL_NAME
+            )
+        os.makedirs(os.path.dirname(os.path.abspath(model)), exist_ok=True)
+        if download_model(model):
+            args.model = model
+            ok(f"Modèle YuNet : {model}")
+        else:
+            fail(
+                f"Modèle YuNet absent ou invalide : {model} ; téléchargement automatique échoué.\n"
+                f"         curl -L --fail -o '{model}' {MODEL_URL}"
+            )
 
     try:
         build = cv2.getBuildInformation()
@@ -1357,7 +1872,48 @@ def axis_step(error, deadzone, gain):
     return gain * effective
 
 
-def show_preview(frame, face, smooth):
+def associate_face_with_object(face, detections, preferred_label=None,
+                              min_face_coverage=0.5):
+    """Match the tracked YuNet face to a detector box containing that face."""
+    if face is None:
+        return None
+    fx, fy, fw, fh = map(float, face[:4])
+    face_area = max(1.0, fw * fh)
+    best = None
+    best_rank = (0, min_face_coverage, -1.0)
+    for detection in detections or ():
+        ox, oy, ow, oh = map(float, detection["box"])
+        ix = max(0.0, min(fx + fw, ox + ow) - max(fx, ox))
+        iy = max(0.0, min(fy + fh, oy + oh) - max(fy, oy))
+        coverage = (ix * iy) / face_area
+        rank = (
+            1 if preferred_label and detection["label"] == preferred_label else 0,
+            coverage,
+            float(detection["score"]),
+        )
+        if coverage >= min_face_coverage and rank > best_rank:
+            best = detection
+            best_rank = rank
+    return best
+
+
+def apply_manual_direction_inversion(pan, tilt, invert_left_right=False,
+                                     invert_up_down=False):
+    """Apply manual-pad axis inversions to button or keyboard directions."""
+    return (-pan if invert_left_right else pan,
+            -tilt if invert_up_down else tilt)
+
+
+def apply_manual_video_transform(frame, flip_vertical=False, rotate_180=False):
+    """Apply the manual preview/detection orientation options successively."""
+    transformed = cv2.flip(frame, 0) if flip_vertical else frame
+    if rotate_180:
+        transformed = cv2.rotate(transformed, cv2.ROTATE_180)
+    return transformed
+
+
+def show_preview(frame, face, smooth, objects=None, target_status=None,
+                 target_label=None, target_message=None):
     display = frame.copy()
     height, width = frame.shape[:2]
     sx = width / DETECT_W
@@ -1373,11 +1929,34 @@ def show_preview(frame, face, smooth):
             2,
         )
 
+    for detection in objects or ():
+        x, y, w, h = detection["box"]
+        p1 = (int(x * sx), int(y * sy))
+        p2 = (int((x + w) * sx), int((y + h) * sy))
+        cv2.rectangle(display, p1, p2, (255, 180, 0), 2)
+        caption = f"{detection['label']} {detection['score']:.2f}"
+        draw_unicode_text(
+            display, caption, (p1[0], max(0, p1[1] - 25)), 16, (0, 180, 255)
+        )
+
     if smooth is not None:
         x = int(width / 2 + smooth[0] * sx)
         y = int(height / 2 + smooth[1] * sy)
         cv2.drawMarker(display, (x, y), (0, 0, 255),
                        cv2.MARKER_CROSS, 20, 2)
+
+    if target_status:
+        caption = tr(
+            "target_confidence", label=target_status["label"],
+            score=target_status["score"] * 100,
+        )
+    elif target_message:
+        caption = target_message
+    elif target_label:
+        caption = tr("target_waiting", label=target_label)
+    else:
+        caption = ""
+    draw_caption_banner(display, caption, height=40, size=19)
 
     try:
         PREVIEW_QUEUE.put_nowait(display.copy())
@@ -1397,6 +1976,14 @@ def parse_args():
     p = argparse.ArgumentParser(description="Suivi de visage PTZ V4L2")
     p.add_argument("-d", "--device", help="nœud V4L2 à utiliser")
     p.add_argument("--model", default=DEFAULT_MODEL, help="chemin du modèle ONNX")
+    p.add_argument("--objects", action="store_true",
+                   help="activer la détection Hailo YOLOv8n (HEF compatible avec l’accélérateur)")
+    p.add_argument("--object-hef", default=DEFAULT_OBJECT_MODEL,
+                   help="chemin du HEF YOLOv8n (téléchargé si absent)")
+    p.add_argument("--object-conf", type=float, default=0.35,
+                   help="seuil de confiance des objets (0 à 1)")
+    p.add_argument("--track-object", metavar="CLASS",
+                   help="suivre cette classe COCO (ex. person) au lieu du visage")
     p.add_argument("--width", type=int, default=640)
     p.add_argument("--height", type=int, default=480)
     p.add_argument("--fps", type=int, default=30)
@@ -1448,7 +2035,7 @@ def parse_args():
         args.score, args.smooth, *args.deadzone,
         args.kp_pan, args.kp_tilt, args.motor_interval,
         args.max_delta, args.lost_recenter, args.frame_timeout,
-        args.zoom_target_ratio, args.zoom_max,
+        args.zoom_target_ratio, args.zoom_max, args.object_conf,
     ]
     if args.zoom_step is not None:
         floats.append(args.zoom_step)
@@ -1472,6 +2059,19 @@ def parse_args():
         p.error("--zoom-max doit être >= 1")
     if args.zoom_step is not None and args.zoom_step <= 0:
         p.error("--zoom-step doit être > 0")
+    if not 0 < args.object_conf <= 1:
+        p.error("--object-conf doit être compris entre 0 exclu et 1")
+    if args.track_object:
+        normalized_class = args.track_object.strip().lower()
+        if normalized_class not in COCO_LABELS:
+            p.error("--track-object doit être l'une des 80 classes COCO")
+        args.track_object = normalized_class
+        args.objects = True
+        args.ai_mode = "auto"
+    elif args.objects:
+        args.ai_mode = "auto"
+    else:
+        args.ai_mode = "off"
 
     return args
 
@@ -1488,6 +2088,11 @@ def run_tracking(args, live_settings=None, stop=None):
     if live_settings is not None:
         with live_settings["lock"]:
             initial = dict(live_settings["values"])
+        ai_mode = getattr(args, "ai_mode", initial.get("ai_mode", "off"))
+        if ai_mode not in ("off", "auto"):
+            ai_mode = "off"
+        args.ai_mode = ai_mode
+        args.objects = ai_mode != "off"
         args.zoom_max = initial["zoom_max"]
         args.zoom_target_ratio = initial["face_target"]
         args.deadzone = (initial["deadzone_x"], initial["deadzone_y"])
@@ -1513,8 +2118,14 @@ def run_tracking(args, live_settings=None, stop=None):
     ptz = None
     cam = None
     feeder = None
+    object_detector = None
+    async_object_detector = None
 
     try:
+        if args.objects:
+            object_detector = HailoObjectDetector(args.object_hef, args.object_conf)
+            async_object_detector = AsyncHailoObjectDetector(object_detector)
+            print(f"Détection d'objets Hailo en arrière-plan : {args.object_hef}")
         ptz = select_camera(args.device)
         print(
             f"Caméra : {ptz.path} ; mode {ptz.mode} ; "
@@ -1575,6 +2186,16 @@ def run_tracking(args, live_settings=None, stop=None):
         search_step_index = 0
         next_search_at = startup_search_started
         last_face = None
+        object_detections = []
+        associated_target = None
+        new_object_result = False
+        latched_target_status = None
+        banner_status = None
+        banner_last_activity = None
+        banner_last_box = None
+        banner_last_label = None
+        last_object_result_generation = 0
+        tracking_target = None
         lost_since = None
         recentered_for_loss = False
         smooth_x = 0.0
@@ -1663,7 +2284,9 @@ def run_tracking(args, live_settings=None, stop=None):
                 warmup_frames_remaining -= 1
                 preview_frame = (crop_center_zoom(frame, zoom.current)
                                  if zoom.digital and zoom.enabled else frame)
-                if args.preview and not show_preview(preview_frame, None, None):
+                if args.preview and not show_preview(
+                    preview_frame, None, None, target_status=banner_status,
+                ):
                     break
                 if warmup_frames_remaining == 0:
                     print("Warm-up terminé (12 images ignorées).")
@@ -1679,17 +2302,93 @@ def run_tracking(args, live_settings=None, stop=None):
             )
 
             if detected_now:
+                new_object_result = False
                 small = cv2.resize(zoomed_frame, (DETECT_W, DETECT_H))
                 _, faces = detector.detect(small)
 
                 if faces is None or len(faces) == 0:
                     last_face = None
-                    has_smooth = False
                 else:
                     # En présence de plusieurs visages, suivre le plus grand.
                     last_face = max(faces, key=lambda face: face[2] * face[3])
+                if async_object_detector is not None:
+                    async_object_detector.submit(small)
+                    result_generation = async_object_detector.result_version()
+                    if result_generation != last_object_result_generation:
+                        new_object_result = True
+                        last_object_result_generation = result_generation
+                        object_detections = async_object_detector.latest()
+                        if object_detections:
+                            latest_object = max(object_detections, key=lambda item: item["score"])
+                            latest_box = latest_object["box"]
+                            is_new_object = banner_last_label != latest_object["label"]
+                            moved = False
+                            if banner_last_box is not None and not is_new_object:
+                                old_x, old_y, old_w, old_h = banner_last_box
+                                new_x, new_y, new_w, new_h = latest_box
+                                old_c = (old_x + old_w / 2, old_y + old_h / 2)
+                                new_c = (new_x + new_w / 2, new_y + new_h / 2)
+                                moved = math.hypot(new_c[0] - old_c[0], new_c[1] - old_c[1]) > 12
+                            if is_new_object or moved:
+                                banner_status = dict(latest_object)
+                                banner_last_activity = time.monotonic()
+                                banner_last_box = latest_box
+                                banner_last_label = latest_object["label"]
+                            elif banner_status is not None and latest_object["score"] > banner_status["score"]:
+                                banner_status = dict(latest_object)
+                        if args.track_object and not any(
+                                item["label"] == args.track_object
+                                for item in object_detections):
+                            latched_target_status = None
+                else:
+                    object_detections = []
+                # With YOLO detections enabled but no --track-object, keep the
+                # historical YuNet face PTZ target and only classify that face.
+                associated_target = (
+                    associate_face_with_object(
+                        last_face, object_detections,
+                        preferred_label=args.track_object,
+                    )
+                    if object_detector is not None and last_face is not None
+                    else None
+                )
+                if associated_target is not None:
+                    latched_target_status = dict(associated_target)
+                elif last_face is None:
+                    latched_target_status = None
+                elif async_object_detector is not None and new_object_result:
+                    # Clear a previous confidence only when a completed fresh
+                    # Hailo result no longer supports the association.
+                    latched_target_status = None
+                if args.track_object or getattr(args, "ai_mode", "off") == "auto":
+                    matching = [d for d in object_detections
+                                if not args.track_object or d["label"] == args.track_object]
+                    if matching:
+                        chosen = max(matching, key=lambda d: d["score"])
+                        x, y, w, h = chosen["box"]
+                        tracking_target = (x, y, w, h)
+                        associated_target = chosen
+                        latched_target_status = dict(chosen)
+                    else:
+                        tracking_target = None
+                        associated_target = None
+                else:
+                    tracking_target = last_face
+                if tracking_target is None:
+                    has_smooth = False
 
-            if last_face is None:
+            if banner_status is not None and banner_last_activity is not None:
+                if time.monotonic() - banner_last_activity >= 5.0:
+                    banner_status = None
+                    banner_last_activity = None
+
+            if tracking_target is None:
+                if (last_face is None
+                        or (args.track_object and new_object_result
+                            and associated_target is None)
+                        or (async_object_detector is not None and new_object_result
+                            and associated_target is None)):
+                    latched_target_status = None
                 if lost_since is None:
                     lost_since = time.monotonic()
 
@@ -1730,7 +2429,10 @@ def run_tracking(args, live_settings=None, stop=None):
 
                 if lost_since is not None:
                     zoom.update_lost(time.monotonic() - lost_since)
-                if args.preview and not show_preview(zoomed_frame, None, None):
+                if args.preview and not show_preview(
+                    zoomed_frame, None, None, object_detections,
+                    target_status=banner_status,
+                ):
                     break
                 continue
 
@@ -1740,7 +2442,9 @@ def run_tracking(args, live_settings=None, stop=None):
 
             # Ne jamais commander plusieurs fois sur la même détection.
             if detected_now:
-                x, y, w, h = last_face[:4]
+                x, y, w, h = tracking_target[:4]
+                # Keep the existing face zoom behavior; when tracking an object,
+                # its relative width is the equivalent zoom-controller input.
                 zoom.update(float(w) / small.shape[1])
                 raw_x = (x + w / 2 - DETECT_W / 2) / detection_zoom
                 raw_y = (y + h / 2 - DETECT_H / 2) / detection_zoom
@@ -1765,8 +2469,9 @@ def run_tracking(args, live_settings=None, stop=None):
                     )
 
             if args.preview and not show_preview(
-                zoomed_frame, last_face, (smooth_x * detection_zoom,
-                                           smooth_y * detection_zoom)
+                zoomed_frame, last_face if not args.track_object else None,
+                (smooth_x * detection_zoom, smooth_y * detection_zoom),
+                object_detections, target_status=banner_status,
             ):
                 break
 
@@ -1774,6 +2479,10 @@ def run_tracking(args, live_settings=None, stop=None):
         print("\nArrêt et libération des ressources.")
         if feeder is not None:
             feeder.stop()
+        if async_object_detector is not None:
+            async_object_detector.close()
+        elif object_detector is not None:
+            object_detector.close()
         if cam is not None:
             cam.close()
         if ptz is not None:
@@ -1785,7 +2494,10 @@ DEFAULT_SETTINGS = {
     "zoom_max": 3.0, "face_target": 0.25, "speed": 1.0,
     "deadzone_x": 16.0, "deadzone_y": 12.0,
     "preview": False, "invert_y": True, "invert_pan": False,
+    "manual_invert_up_down": False, "manual_invert_left_right": False,
+    "manual_invert_video": False, "manual_rotate_video_180": False,
     "zoom_enabled": True, "virtual_video": False, "language": "en",
+    "ai_mode": "off",
 }
 
 # --- V7 : constantes du service ---
@@ -1818,6 +2530,16 @@ def load_settings(args):
     except (OSError, ValueError, TypeError) as exc:
         print(f"[AVERTISSEMENT] Réglages illisibles, valeurs par défaut utilisées ({exc}).",
               file=sys.stderr)
+    # An explicit CLI request must win over an older saved setting. In tray
+    # mode --preview also starts tracking so there are frames to display.
+    if args.preview:
+        values["preview"] = True
+    mode = values.get("ai_mode", "off")
+    values["ai_mode"] = "off" if mode in ("off", "disabled", "none", False) else "auto"
+    if args.objects:
+        values["ai_mode"] = "auto"
+    elif args.no_tray:
+        values["ai_mode"] = "off"
     return values
 
 
@@ -1836,9 +2558,11 @@ def check_startup_prerequisites(args, need_tray):
     global cv2, np
     need_virtual_video = bool(getattr(args, "virtual_video", False))
     ensure_nix_environment(need_tray=need_tray, need_gui=bool(args.preview),
-                           need_virtual_video=need_virtual_video)
+                           need_virtual_video=need_virtual_video,
+                           need_hailo=bool(args.objects))
     errors = quick_missing(need_tray=need_tray, need_gui=bool(args.preview),
-                           need_virtual_video=need_virtual_video)
+                           need_virtual_video=need_virtual_video,
+                           need_hailo=bool(args.objects))
     # pystray est facultatif : main() active le mode console si son import échoue.
     errors = [error for error in errors if error != "module Python pystray"]
     pystray_import_failed = False
@@ -1968,9 +2692,18 @@ class TrayApplication:
         self.manual_stop = None
         self.manual_commands = None
         self.manual_status_queue = queue.Queue()
+        self.manual_detect_button = None
+        self.manual_vars = {}
+        self._ai_start_pending = None
+        self.ai_mode = "auto" if args.objects else settings.get("ai_mode", "off")
+        self.ai_mode = "off" if self.ai_mode == "off" else "auto"
+        if self.ai_mode != settings.get("ai_mode", "off"):
+            settings["ai_mode"] = self.ai_mode
+        self.ai_tray_item = None
         self._manual_pending = False
         self._tracking_pending = False
         self._last_tracking_state = False
+        self._worker_args = None
         self.closed = threading.Event()
         self.tray_failed = False
         self.root = tk.Tk()
@@ -1978,57 +2711,87 @@ class TrayApplication:
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_settings)
         self.root.withdraw()
+        self._preview_requested = bool(args.preview)
+        if self._preview_requested:
+            with self.shared["lock"]:
+                self.shared["values"]["preview"] = True
+                settings["preview"] = True
         self.preview_window = tk.Toplevel(self.root)
         self.preview_window.protocol("WM_DELETE_WINDOW", self._hide_preview)
         self.preview_window.title(tr("preview_title"))
+        self.preview_window.resizable(False, False)
         self.preview_label = tk.Label(self.preview_window, text=tr("preview_waiting"))
         self.preview_label.pack(padx=8, pady=8)
         self.preview_photo = None
-        self.preview_window.withdraw()
+        if self._preview_requested:
+            self.preview_window.deiconify()
+            self._preview_requested = False
+        else:
+            self.preview_window.withdraw()
         self.vars = {}
         self.icon = None
         self._build_settings()
 
     def _build_settings(self):
         tk = self.tk
-        frame = tk.Frame(self.root, padx=18, pady=14)
-        frame.pack(fill="both", expand=True)
-        tk.Label(frame, text=tr("settings_heading"), font=("Sans", 14, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        outer = tk.Frame(self.root, padx=18, pady=14)
+        outer.pack(fill="both", expand=True)
+        tk.Label(outer, text=tr("settings_heading"),
+                 font=("Sans", 14, "bold")).pack(anchor="w", pady=(0, 10))
+        with self.shared["lock"]:
+            values = dict(self.shared["values"])
+
+        def section(title):
+            group = tk.LabelFrame(outer, text=title, padx=10, pady=7)
+            group.pack(fill="x", pady=5)
+            group.columnconfigure(1, weight=1)
+            return group
+
+        tracking = section(tr("tracking_section"))
         specs = [("zoom_max", "max_zoom", 1.0, 8.0, 0.1),
                  ("face_target", "face_target", 0.10, 0.80, 0.01),
                  ("speed", "tracking_speed", 0.2, 3.0, 0.05),
                  ("deadzone_x", "deadzone_x", 0, 100, 1),
                  ("deadzone_y", "deadzone_y", 0, 100, 1)]
-        with self.shared["lock"]:
-            values = dict(self.shared["values"])
-        for row, (key, label_key, low, high, resolution) in enumerate(specs, 1):
-            tk.Label(frame, text=tr(label_key)).grid(row=row, column=0, sticky="w", pady=3)
-            var = tk.DoubleVar(value=values[key])
-            self.vars[key] = var
-            tk.Scale(frame, variable=var, from_=low, to=high, resolution=resolution,
+        for row, (key, label_key, low, high, resolution) in enumerate(specs):
+            tk.Label(tracking, text=tr(label_key)).grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+            var = tk.DoubleVar(value=values[key]); self.vars[key] = var
+            tk.Scale(tracking, variable=var, from_=low, to=high, resolution=resolution,
                      orient="horizontal", length=250, showvalue=True).grid(
                          row=row, column=1, sticky="ew")
+
+        detection = section(tr("ai_section"))
+        self.ai_mode_var = tk.StringVar(value=self.ai_mode)
+        for row, (value, label_key) in enumerate((
+                ("off", "ai_mode_off"), ("auto", "ai_mode_auto"))):
+            tk.Radiobutton(detection, text=tr(label_key), variable=self.ai_mode_var,
+                           value=value).grid(row=row, column=0, columnspan=2, sticky="w", pady=2)
+        self.vars["ai_mode"] = self.ai_mode_var
+
+        options = section(tr("options_section"))
         checkbox_specs = (("preview", "preview_video"), ("invert_y", "invert_tilt"),
-                          ("invert_pan", "invert_pan"), ("virtual_video", "virtual_video"))
-        for row, (key, label_key) in enumerate(checkbox_specs, 6):
-            var = tk.BooleanVar(value=values[key]); self.vars[key] = var
+                          ("invert_pan", "invert_pan"), ("zoom_enabled", "zoom_enabled"),
+                          ("virtual_video", "virtual_video"))
+        for row, (key, label_key) in enumerate(checkbox_specs):
+            var = tk.BooleanVar(value=values.get(key, False)); self.vars[key] = var
             preview_disabled = key == "preview" and not self.preview_available
-            tk.Checkbutton(frame, text=tr(label_key), variable=var,
+            tk.Checkbutton(options, text=tr(label_key), variable=var,
                            state="disabled" if preview_disabled else "normal").grid(
-                row=row, column=0, columnspan=2, sticky="w", pady=3)
-        tk.Label(frame, text=tr("language")).grid(row=10, column=0, sticky="w", pady=3)
+                row=row, column=0, columnspan=2, sticky="w", pady=2)
+
+        language = section(tr("language"))
+        tk.Label(language, text=tr("language")).grid(row=0, column=0, sticky="w", padx=(0, 8))
         lang_var = tk.StringVar(value=values.get("language", "en")); self.vars["language"] = lang_var
-        language_menu = tk.OptionMenu(frame, lang_var, "en", "fr")
+        language_menu = tk.OptionMenu(language, lang_var, "en", "fr")
         language_menu["menu"].delete(0, "end")
         language_menu["menu"].add_command(label=tr("english_language"), command=lambda: lang_var.set("en"))
         language_menu["menu"].add_command(label=tr("french_language"), command=lambda: lang_var.set("fr"))
-        language_menu.grid(row=10, column=1, sticky="w")
-        tk.Button(frame, text=tr("save"), command=self.apply_settings).grid(
-            row=11, column=0, sticky="w", pady=(10, 0))
-        tk.Button(frame, text=tr("close"), command=self.hide_settings).grid(
-            row=11, column=1, sticky="e", pady=(10, 0))
-        frame.columnconfigure(1, weight=1)
+        language_menu.grid(row=0, column=1, sticky="w")
+
+        buttons = tk.Frame(outer)
+        buttons.pack(fill="x", pady=(10, 0))
+        tk.Button(buttons, text=tr("save"), command=self.apply_settings).pack(side="left")
+        tk.Button(buttons, text=tr("close"), command=self.hide_settings).pack(side="right")
 
     def _read_setting_var(self, var):
         """Read a Tk variable, accepting decimal commas for DoubleVar values."""
@@ -2050,16 +2813,37 @@ class TrayApplication:
         with self.shared["lock"]:
             self.shared["values"].update(
                 {key: self._read_setting_var(var) for key, var in self.vars.items()})
+            self.shared["values"]["ai_mode"] = (
+                "off" if self.shared["values"].get("ai_mode") == "off" else "auto")
             settings = dict(self.shared["values"])
+        selected_mode = settings["ai_mode"]
         try:
             save_settings(settings)
             if settings.get("language", "en") != CURRENT_LANGUAGE:
                 self.messagebox.showinfo(tr("app_name"), tr("language_restart"))
-            if self.icon is not None:
-                self.icon.menu = self._build_menu()
-            print(tr("settings_saved"))
         except OSError as exc:
             self.messagebox.showerror(tr("app_name"), tr("save_error", error=exc))
+            return
+
+        mode_changed = selected_mode != self.ai_mode
+        self.ai_mode = selected_mode
+        if mode_changed:
+            self._ai_start_pending = selected_mode
+            if self._tracking_is_active():
+                self._stop_tracking()
+            elif self.manual_thread is not None and self.manual_thread.is_alive():
+                self._tracking_pending = True
+                self._stop_manual(close_window=True)
+            elif selected_mode == "auto":
+                self._start_tracking()
+            else:
+                self.args.ai_mode = "off"
+                self.args.objects = False
+                self.args.track_object = None
+                self._ai_start_pending = None
+        if self.icon is not None:
+            self.icon.menu = self._build_menu()
+        print(tr("settings_saved"))
 
     def show_settings(self):
         self.root.deiconify(); self.root.lift()
@@ -2070,6 +2854,9 @@ class TrayApplication:
     def _tracking_is_active(self):
         """Retourne l'état réel du suivi, d'après la vie du thread worker."""
         return self.worker is not None and self.worker.is_alive()
+
+    def _current_tracking_args(self):
+        return self._worker_args if self._worker_args is not None else self.args
 
     def _refresh_tracking_menu_if_needed(self):
         """Rafraîchit le libellé du menu quand l'état réel change."""
@@ -2089,18 +2876,27 @@ class TrayApplication:
     def _start_tracking(self):
         if self._tracking_is_active():
             return
+        if self._ai_start_pending is not None:
+            mode = self._ai_start_pending
+            self.args.ai_mode = mode
+            self.args.objects = mode != "off"
+            self.args.track_object = None
+            self.args.object_hef = DEFAULT_OBJECT_MODEL
+            self._ai_start_pending = None
+        self._worker_args = argparse.Namespace(**vars(self.args))
         if self.manual_thread is not None and self.manual_thread.is_alive():
             self._tracking_pending = True
             self._stop_manual(close_window=True)
             return
         self.worker_stop = threading.Event()
-        self.worker = threading.Thread(target=self._tracking_worker,
-                                       name="suivi-visage", daemon=True)
+        self.worker = threading.Thread(
+            target=self._tracking_worker, args=(self._worker_args,),
+            name="suivi-visage", daemon=True
+        )
         self.worker.start()
         print("Démarrage du suivi demandé.")
 
-    def _tracking_worker(self):
-        args = argparse.Namespace(**vars(self.args))
+    def _tracking_worker(self, args):
         try:
             run_tracking(args, self.shared, self.worker_stop)
         except Exception as exc:
@@ -2166,6 +2962,7 @@ class TrayApplication:
         """Recrée la fenêtre d'aperçu si elle a été détruite."""
         self.preview_window = self.tk.Toplevel(self.root)
         self.preview_window.title(tr("preview_title"))
+        self.preview_window.resizable(False, False)
         self.preview_window.protocol("WM_DELETE_WINDOW", self._hide_preview)
         self.preview_label = self.tk.Label(self.preview_window, text=tr("preview_waiting"))
         self.preview_label.pack(padx=8, pady=8)
@@ -2218,6 +3015,41 @@ class TrayApplication:
                                 command=lambda: self._manual_press(0, 0, center=True))
         center.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(5, 0))
         self.manual_buttons.append(center)
+        manual_checkbox_specs = (
+            ("manual_invert_up_down", "manual_invert_up_down"),
+            ("manual_invert_left_right", "manual_invert_left_right"),
+            ("manual_invert_video", "manual_invert_video"),
+            ("manual_rotate_video_180", "manual_rotate_video_180"),
+        )
+        with self.shared["lock"]:
+            manual_settings = dict(self.shared["values"])
+        for row, (key, label_key) in enumerate(manual_checkbox_specs, start=6):
+            var = self.tk.BooleanVar(value=bool(manual_settings.get(key, False)))
+            self.manual_vars[key] = var
+            self.tk.Checkbutton(
+                frame, text=tr(label_key), variable=var,
+                command=lambda setting=key: self._manual_setting_changed(setting),
+            ).grid(row=row, column=0, columnspan=3, sticky="w", pady=1)
+        self.manual_detect_button = self.tk.Button(
+            frame, text=tr("manual_detect"), state="disabled",
+            command=self._manual_detect_once,
+        )
+        self.manual_detect_button.grid(
+            row=10, column=0, columnspan=3, sticky="ew", pady=(5, 0)
+        )
+        # Keyboard alternatives to the directional pad; both input methods
+        # pass through _manual_press so the same inversion settings apply.
+        for key, pan, tilt in (("<Up>", 0, 1), ("<w>", 0, 1),
+                               ("<Down>", 0, -1), ("<s>", 0, -1),
+                               ("<Left>", -1, 0), ("<a>", -1, 0),
+                               ("<Right>", 1, 0), ("<d>", 1, 0)):
+            window.bind(key, lambda _event, p=pan, t=tilt: self._manual_press(p, t))
+        for key in ("<KeyRelease-Up>", "<KeyRelease-Down>", "<KeyRelease-Left>",
+                    "<KeyRelease-Right>", "<KeyRelease-w>", "<KeyRelease-a>",
+                    "<KeyRelease-s>", "<KeyRelease-d>"):
+            window.bind(key, lambda _event: self._manual_press(0, 0))
+        window.bind("<FocusOut>", lambda _event: self._manual_press(0, 0))
+        window.focus_set()
         self._manual_pending = True
         self._tracking_pending = False
         if self._tracking_is_active():
@@ -2225,14 +3057,87 @@ class TrayApplication:
             self.manual_status.configure(text=tr("stopping_tracking"))
         self._advance_modes()
 
+    def _manual_setting_changed(self, key):
+        """Persist a manual control option immediately when its checkbox changes."""
+        if key not in self.manual_vars:
+            return
+        with self.shared["lock"]:
+            self.shared["values"][key] = bool(self.manual_vars[key].get())
+            snapshot = dict(self.shared["values"])
+        try:
+            save_settings(snapshot)
+        except OSError as exc:
+            print(f"Erreur sauvegarde du réglage manuel {key} : {exc}", file=sys.stderr)
+
+    def _manual_detect_once(self):
+        """Queue exactly one IA inference on the latest manual-camera frame."""
+        if (self.manual_commands is None or self.manual_thread is None
+                or not self.manual_thread.is_alive()):
+            return
+        if self.manual_detect_button is not None:
+            try:
+                self.manual_detect_button.configure(state="disabled")
+            except self.tk.TclError:
+                return
+        self.manual_commands.put(("detect", 0, 0))
+
+    def _manual_detection_worker(self, requests, results):
+        """Run requested frames through the shared async Hailo pipeline."""
+        async_detector = None
+        try:
+            while True:
+                frame = requests.get()
+                if frame is None:
+                    break
+                try:
+                    if async_detector is None:
+                        async_detector = AsyncHailoObjectDetector(
+                            HailoObjectDetector(self.args.object_hef, self.args.object_conf)
+                        )
+                    previous_version = async_detector.result_version()
+                    async_detector.submit(frame)
+                    while (async_detector.result_version() == previous_version
+                           and not async_detector.closed.wait(0.02)):
+                        pass
+                    detections = async_detector.latest()
+                    best = max(detections, key=lambda item: item["score"]) if detections else None
+                    results.put(("result", best))
+                except Exception as exc:
+                    results.put(("error", str(exc)))
+                    if async_detector is not None and async_detector.closed.is_set():
+                        try:
+                            async_detector.close()
+                        except Exception:
+                            pass
+                        async_detector = None
+        finally:
+            if async_detector is not None:
+                try:
+                    async_detector.close()
+                except Exception as exc:
+                    print(f"Erreur fermeture détecteur IA manuel : {exc}", file=sys.stderr)
+
     def _manual_press(self, pan, tilt, center=False):
         if self.manual_commands is not None:
+            with self.shared["lock"]:
+                values = self.shared["values"]
+                invert_left_right = bool(values.get("manual_invert_left_right", False))
+                invert_up_down = bool(values.get("manual_invert_up_down", False))
+            pan, tilt = apply_manual_direction_inversion(
+                pan, tilt, invert_left_right, invert_up_down)
             self.manual_commands.put(("center" if center else "move", pan, tilt))
 
     def _set_manual_controls(self, enabled):
         for button in self.manual_buttons:
             try:
                 button.configure(state="normal" if enabled else "disabled")
+            except self.tk.TclError:
+                pass
+        if self.manual_detect_button is not None:
+            try:
+                self.manual_detect_button.configure(
+                    state="normal" if enabled else "disabled"
+                )
             except self.tk.TclError:
                 pass
 
@@ -2255,6 +3160,19 @@ class TrayApplication:
     def _manual_worker(self):
         ptz = None
         cam = None
+        detect_requests = queue.Queue()
+        detect_results = queue.Queue()
+        detect_thread = threading.Thread(
+            target=self._manual_detection_worker,
+            args=(detect_requests, detect_results),
+            name="manual-one-shot-detection", daemon=True,
+        )
+        detect_thread.start()
+        banner_status = None
+        banner_message = None
+        banner_last_activity = None
+        detect_pending = False
+        latest_frame = None
         try:
             ptz = select_camera(self.args.device)
             # Le mode manuel arrêtait le worker de suivi (et donc sa capture)
@@ -2282,6 +3200,8 @@ class TrayApplication:
                             self.manual_status_queue.put(("message", tr("center_unavailable")))
                         else:
                             self.manual_status_queue.put(("message", tr("camera_centered")))
+                    elif command == "detect":
+                        detect_pending = True
                 except queue.Empty:
                     pass
 
@@ -2290,15 +3210,59 @@ class TrayApplication:
                     last_seq = seq
                     last_frame_at = time.monotonic()
                     with self.shared["lock"]:
-                        preview_enabled = bool(self.shared["values"].get("preview", False))
-                    if preview_enabled:
-                        show_preview(frame, None, None)
+                        flip_manual_video = bool(
+                            self.shared["values"].get("manual_invert_video", False))
+                        rotate_manual_video_180 = bool(
+                            self.shared["values"].get("manual_rotate_video_180", False))
+                    # Appliquer les transformations avant l'aperçu et l'inférence :
+                    # leurs coordonnées restent cohérentes avec l'image affichée.
+                    manual_frame = apply_manual_video_transform(
+                        frame, flip_manual_video, rotate_manual_video_180)
+                    latest_frame = manual_frame
+                    if detect_pending:
+                        # L'inférence manuelle est indépendante du mode IA auto :
+                        # seule cette frame fraîche est envoyée au worker lazy.
+                        detect_requests.put(manual_frame.copy())
+                        detect_pending = False
                 elif time.monotonic() - last_frame_at > self.args.frame_timeout:
                     raise RuntimeError(
                         tr("no_new_frame")
                     )
 
                 now = time.monotonic()
+                while True:
+                    try:
+                        result_kind, result = detect_results.get_nowait()
+                    except queue.Empty:
+                        break
+                    banner_last_activity = now
+                    if result_kind == "error":
+                        banner_status = None
+                        banner_message = tr("detection_unavailable", error=result)
+                    elif result is None:
+                        banner_status = None
+                        banner_message = tr("detection_none")
+                    else:
+                        banner_status = dict(result)
+                        banner_message = None
+                    # Le résultat est exclusivement affiché sur la preview.
+                    # L'événement sert seulement à réactiver le bouton Détection.
+                    self.manual_status_queue.put(("detection_done", None))
+                if (banner_last_activity is not None
+                        and now - banner_last_activity >= 5.0):
+                    banner_status = None
+                    banner_message = None
+                    banner_last_activity = None
+                with self.shared["lock"]:
+                    preview_enabled = bool(self.shared["values"].get("preview", False))
+                # Toujours rafraîchir la preview à partir du dernier frame caméra
+                # conservé : le résultat de détection ne doit jamais devenir la
+                # source vidéo ni laisser le bandeau recouvrir toute l'image.
+                if preview_enabled and latest_frame is not None:
+                    show_preview(
+                        latest_frame, None, None, target_status=banner_status,
+                        target_message=banner_message,
+                    )
                 if direction != (0, 0) and now - last_move >= interval:
                     with self.shared["lock"]:
                         invert_tilt = bool(self.shared["values"].get("invert_y", True))
@@ -2314,6 +3278,8 @@ class TrayApplication:
         except Exception as exc:
             self.manual_status_queue.put(("error", tr("manual_error", error=exc)))
         finally:
+            detect_requests.put(None)
+            detect_thread.join(timeout=12.0)
             try:
                 if cam is not None:
                     cam.close()
@@ -2323,16 +3289,26 @@ class TrayApplication:
                 self.manual_status_queue.put(("stopped", tr("manual_stopped")))
 
     def _advance_modes(self):
-        if self._manual_pending and not self._tracking_is_active() and not (
-                self.manual_thread is not None and self.manual_thread.is_alive()):
+        manual_active = (
+            self.manual_thread is not None and self.manual_thread.is_alive()
+        )
+        if (self._manual_pending and not self._tracking_is_active()
+                and not manual_active):
             self._manual_pending = False
             self.manual_stop = threading.Event()
             self.manual_commands = queue.Queue()
-            self.manual_thread = threading.Thread(target=self._manual_worker,
-                                                  name="pilotage-manuel", daemon=True)
+            self.manual_thread = threading.Thread(
+                target=self._manual_worker, name="pilotage-manuel", daemon=True
+            )
             self.manual_thread.start()
-        if self._tracking_pending and not (
-                self.manual_thread is not None and self.manual_thread.is_alive()):
+            manual_active = True
+        if (self._ai_start_pending is not None and not self._tracking_is_active()
+                and not manual_active):
+            # Restart in the selected mode, including AI-off, which resumes
+            # the original YuNet-only face tracking loop.
+            self._start_tracking()
+        if (self._tracking_pending and not self._tracking_is_active()
+                and not manual_active):
             self._tracking_pending = False
             self._start_tracking()
 
@@ -2342,11 +3318,20 @@ class TrayApplication:
                 kind, text = self.manual_status_queue.get_nowait()
             except queue.Empty:
                 break
-            if self.manual_status is not None:
+            if text is not None and self.manual_status is not None:
                 try:
-                    self.manual_status.configure(text=text)
+                    self.manual_status.configure(text=text or "")
                 except self.tk.TclError:
                     pass
+            if kind == "detection_done":
+                if self.manual_detect_button is not None:
+                    try:
+                        self.manual_detect_button.configure(
+                            state="normal" if self.manual_thread and self.manual_thread.is_alive()
+                            else "disabled"
+                        )
+                    except self.tk.TclError:
+                        pass
             if kind == "ready":
                 self._set_manual_controls(True)
             elif kind in ("error", "stopped"):
@@ -2369,6 +3354,7 @@ class TrayApplication:
             zoom_enabled = bool(self.shared["values"]["zoom_enabled"])
             preview_enabled = bool(self.shared["values"]["preview"])
             virtual_enabled = bool(self.shared["values"].get("virtual_video", False))
+            ai_mode = self.shared["values"].get("ai_mode", "off")
         zoom_text = tr("zoom_on") if zoom_enabled else tr("zoom_off")
         preview_text = tr("preview_on") if preview_enabled else tr("preview_off")
         if not self.preview_available:
@@ -2496,6 +3482,10 @@ class TrayApplication:
     def run(self):
         self.icon_thread = threading.Thread(target=self._run_icon, name="icône-tray", daemon=True)
         self.icon_thread.start()
+        with self.shared["lock"]:
+            preview_enabled = bool(self.shared["values"].get("preview", False))
+        if preview_enabled:
+            self._start_tracking()
         self.root.after(150, self._poll_commands)
         self.root.mainloop()
         self._stop_tracking()
@@ -2746,6 +3736,10 @@ def main():
     global CURRENT_LANGUAGE
     if settings is not None:
         CURRENT_LANGUAGE = settings.get("language", "en") if settings.get("language") in ("en", "fr") else "en"
+        saved_ai_mode = settings.get("ai_mode", "off")
+        saved_ai_mode = "off" if saved_ai_mode in ("off", "disabled", "none", False) else "auto"
+        args.ai_mode = saved_ai_mode
+        args.objects = saved_ai_mode != "off"
     if need_tray and settings["preview"]:
         args.preview = True
     check_startup_prerequisites(args, need_tray)
@@ -2753,8 +3747,10 @@ def main():
         try:
             import pystray  # noqa: F401
         except Exception as exc:
-            print(f"Avertissement : impossible de charger pystray ({exc}) ; poursuite sans icône de tray.",
-                  file=sys.stderr)
+            print(
+                f"Avertissement : impossible de charger pystray ({exc}) ; "
+                "poursuite sans icône de tray.", file=sys.stderr)
+            # --preview remains available as a standalone Tk window.
             args.no_tray = True
             need_tray = False
     if args.no_tray:
