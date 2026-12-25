@@ -1,4 +1,10 @@
-# Follow Me — Linux PTZ face tracking / suivi de visage PTZ sous Linux
+# Follow Me
+
+Linux driver for webcams with optional AI object detection on Hailo, GPU or CPU.
+Offers a follow mode for both motorized and non-motorized webcams.
+
+## Usage
+After deployment, type:    Follow-me
 
 [English](#english) | [Français](#francais)
 
