@@ -1,4 +1,6 @@
-# NixOS integration
+# NixOS integration 
+
+# any debian like user to update ?
 
 `follow-me.nix` is an optional NixOS module for installing the webcam application. It packages the Python environment and launcher, lets each user opt into `video` device access, optionally configures `v4l2loopback`, and can add the vendor Hailo-10H runtime/USB firmware support.
 
